@@ -280,6 +280,23 @@ EOF
         log_warn "NTP-клиент не найден — установите chrony или ntp вручную"
     fi
 
+    # ── journald ─────────────────────────────────────────────────────────────
+    if [[ "$HAS_SYSTEMD" == "true" ]]; then
+        log_step "Настраиваем лимиты systemd-journald"
+        run mkdir -p /etc/systemd/journald.conf.d
+        if [[ "$DRY_RUN" != "true" ]]; then
+            cat > /etc/systemd/journald.conf.d/99-server-init.conf << 'EOF'
+[Journal]
+SystemMaxUse=200M
+MaxRetentionSec=1month
+EOF
+        else
+            echo -e "  ${DIM}[dry-run] создан /etc/systemd/journald.conf.d/99-server-init.conf${RESET}"
+        fi
+        run systemctl restart systemd-journald 2>/dev/null || true
+        log_ok "journald: лимит 200M, хранение 1month"
+    fi
+
     # ── Локали ───────────────────────────────────────────────────────────────
     log_step "Настраиваем локали (en_US.UTF-8 + ru_RU.UTF-8)"
     case "$OS_FAMILY" in
@@ -333,6 +350,37 @@ EOF
     fi
     log_ok "Локали настроены: LANG=en_US.UTF-8, ru_RU.UTF-8 как вспомогательная"
 
+    # ── Sysctl + TCP BBR ─────────────────────────────────────────────────────
+    log_step "Настраиваем sysctl (память, TCP BBR, сетевая защита)"
+    run mkdir -p /etc/modules-load.d /etc/sysctl.d
+    if [[ "$DRY_RUN" != "true" ]]; then
+        echo "tcp_bbr" > /etc/modules-load.d/bbr.conf
+        modprobe tcp_bbr 2>/dev/null || true
+        cat > /etc/sysctl.d/99-server-init.conf << 'EOF'
+# /etc/sysctl.d/99-server-init.conf — создано server-init.sh
+
+# Память и кэш ФС
+vm.swappiness = 10
+vm.vfs_cache_pressure = 50
+
+# Алгоритм управления перегрузкой TCP BBR
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+
+# Базовая сетевая защита
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+EOF
+        sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-server-init.conf >/dev/null 2>&1 || true
+        log_ok "Применены параметры /etc/sysctl.d/99-server-init.conf (BBR + базовая защита)"
+    else
+        echo -e "  ${DIM}[dry-run] создан /etc/modules-load.d/bbr.conf и /etc/sysctl.d/99-server-init.conf${RESET}"
+    fi
+
     # ── Обновление индекса пакетов ────────────────────────────────────────────
     log_step "Обновляем индекс пакетов"
     run pkg_update
@@ -346,27 +394,36 @@ setup_extra_repos() {
     case "$OS_FAMILY" in
         # ── Debian: contrib, non-free, backports ──────────────────────────────
         debian)
+            if [[ "$OS_ID" != "debian" ]]; then
+                log_skip "Ubuntu/производный дистрибутив: Debian sources не добавляются"
+                return 0
+            fi
             local src="/etc/apt/sources.list"
             local changed=false
             local codename="$OS_CODENAME"
             [[ -z "$codename" ]] && codename=$(lsb_release -sc 2>/dev/null || echo "")
             [[ -z "$codename" ]] && { log_skip "Не удалось определить codename — пропускаем backports"; return 0; }
-            log_info "Debian/Ubuntu codename: ${codename}"
+            log_info "Debian codename: ${codename}"
+
+            local deb_comps="contrib non-free"
+            if ([[ "$OS_VERSION" =~ ^[0-9]+$ ]] && (( OS_VERSION >= 12 ))) || [[ "$codename" =~ ^(bookworm|trixie|forky|sid)$ ]]; then
+                deb_comps="contrib non-free non-free-firmware"
+            fi
 
             if [[ "$DRY_RUN" != "true" ]]; then
                 # non-free
                 if grep -q "^deb " "$src" 2>/dev/null && ! grep -q "non-free" "$src" 2>/dev/null; then
-                    sed -i '/^deb http.*debian\.org\/debian[[:space:]]/ s/$/ contrib non-free/' "$src" 2>/dev/null || true
-                    changed=true; log_ok "Добавлены contrib non-free"
+                    sed -i '/^deb http.*debian\.org\/debian[[:space:]]/ s/$/ '"${deb_comps}"'/' "$src" 2>/dev/null || true
+                    changed=true; log_ok "Добавлены ${deb_comps}"
                 fi
                 # security
                 if ! grep -qE "^deb.*security" "$src" 2>/dev/null; then
-                    echo "deb http://security.debian.org/debian-security ${codename}-security main contrib non-free" >> "$src"
+                    echo "deb http://security.debian.org/debian-security ${codename}-security main ${deb_comps}" >> "$src"
                     changed=true; log_ok "Добавлен ${codename}-security"
                 fi
                 # backports (для chafa, bat, более новые версии)
                 if ! grep -q "backports" "$src" 2>/dev/null; then
-                    echo "deb http://deb.debian.org/debian ${codename}-backports main contrib non-free" >> "$src"
+                    echo "deb http://deb.debian.org/debian ${codename}-backports main ${deb_comps}" >> "$src"
                     changed=true; log_ok "Добавлены ${codename}-backports"
                 fi
                 [[ "$changed" == "true" ]] && { apt-get update -qq; log_ok "apt-get update после обновления источников"; } \
@@ -754,17 +811,23 @@ configure_bash() {
         cat > "$profile_d_file" << 'BASHRC'
 # ============================================================
 #  /etc/profile.d/99-server-init.sh — Terminal Ergonomics
-#  Загружается всеми sh-совместимыми оболочками при логине
-#  и bash в интерактивном режиме.
+#  Загружается в интерактивных сессиях bash.
 # ============================================================
 
 # Только для интерактивных сессий bash
-[ -z "$BASH_VERSION" ] && return
+[ -z "${BASH_VERSION:-}" ] && return
 [[ $- != *i* ]] && return
+
+# Гарантируем наличие /usr/local/bin в PATH
+case ":$PATH:" in
+    *:/usr/local/bin:*) ;;
+    *) export PATH="/usr/local/bin:$PATH" ;;
+esac
 
 # ─── Редактор по умолчанию ───────────────────────────────────────────────────
 export EDITOR="${EDITOR:-nano}"
 export VISUAL="$EDITOR"
+export STARSHIP_CONFIG="/etc/starship/starship.toml"
 
 # ─── АЛИАСЫ БЫСТРОЙ НАВИГАЦИИ ────────────────────────────────────────────────
 alias ..='cd ..'
@@ -819,9 +882,8 @@ export HISTTIMEFORMAT='%F %T  '
 shopt -s histappend
 
 # ─── ГОРЯЧИЕ КЛАВИШИ ─────────────────────────────────────────────────────────
-# Полный список в MOTD cheatsheet (команда: cheatsheet)
-bind '"\e[A": history-search-backward' 2>/dev/null || true  # ↑ с фильтром
-bind '"\e[B": history-search-forward'  2>/dev/null || true  # ↓ с фильтром
+bind '"\e[A": history-search-backward' 2>/dev/null || true
+bind '"\e[B": history-search-forward'  2>/dev/null || true
 bind 'set completion-ignore-case on'   2>/dev/null || true
 bind 'set show-all-if-ambiguous on'    2>/dev/null || true
 bind 'set colored-stats on'            2>/dev/null || true
@@ -850,14 +912,14 @@ command -v zoxide &>/dev/null && eval "$(zoxide init bash)"
 command -v starship &>/dev/null && eval "$(starship init bash)"
 
 # ─── АЛИАСЫ ──────────────────────────────────────────────────────────────────
-alias cheatsheet='bash /etc/profile.d/99-cheatsheet.sh 2>/dev/null || echo "cheatsheet не найден"'
+alias cheatsheet='/usr/local/bin/cheatsheet'
 
 # ─── ФУНКЦИЯ mkcd ────────────────────────────────────────────────────────────
 mkcd() { mkdir -p "$1" && cd "$1" || return 1; }
 
 # ─── ФУНКЦИЯ extract ─────────────────────────────────────────────────────────
 extract() {
-    [[ -z "$1" ]] && { echo "Использование: extract <файл>"; return 1; }
+    [[ -z "${1:-}" ]] && { echo "Использование: extract <файл>"; return 1; }
     [[ ! -f "$1" ]] && { echo "Файл не найден: $1"; return 1; }
     case "$1" in
         *.tar.bz2|*.tbz2) tar xjf "$1"  ;; *.tar.gz|*.tgz) tar xzf "$1"    ;;
@@ -934,11 +996,6 @@ fi
 EOF
                 log_ok "Добавлена загрузка /etc/bashrc.d в /etc/bashrc"
             fi
-        fi
-
-        # Экспорт STARSHIP_CONFIG в profile.d
-        if ! grep -q 'STARSHIP_CONFIG' "$profile_d_file" 2>/dev/null; then
-            echo 'export STARSHIP_CONFIG="/etc/starship/starship.toml"' >> "$profile_d_file"
         fi
 
     else
@@ -1033,7 +1090,10 @@ install_motd() {
     log_section "6 · MOTD Cheatsheet"
 
     # Путь к cheatsheet-скрипту (универсальный)
-    local cheatsheet_script="/etc/profile.d/99-cheatsheet.sh"
+    local cheatsheet_script="/usr/local/bin/cheatsheet"
+
+    # Удаляем устаревший скрипт из /etc/profile.d/ (если остался от прошлой версии)
+    [[ -f /etc/profile.d/99-cheatsheet.sh ]] && run rm -f /etc/profile.d/99-cheatsheet.sh
 
     # Отключить шумные Debian MOTD
     if [[ "$OS_FAMILY" == "debian" ]]; then
@@ -1047,16 +1107,20 @@ install_motd() {
 
     # RHEL/Arch/Alpine: добавляем вызов в /etc/profile (выполняется при логине)
     if [[ "$OS_FAMILY" != "debian" && "$DRY_RUN" != "true" ]]; then
-        if [[ -f /etc/profile ]] && ! grep -q '99-cheatsheet' /etc/profile; then
-            echo "[ -f /etc/profile.d/99-cheatsheet.sh ] && bash /etc/profile.d/99-cheatsheet.sh" >> /etc/profile
+        if [[ -f /etc/profile ]]; then
+            if grep -q '99-cheatsheet' /etc/profile; then
+                sed -i 's|.*99-cheatsheet.*|[ -x /usr/local/bin/cheatsheet ] \&\& /usr/local/bin/cheatsheet|' /etc/profile
+            elif ! grep -q '/usr/local/bin/cheatsheet' /etc/profile; then
+                echo '[ -x /usr/local/bin/cheatsheet ] && /usr/local/bin/cheatsheet' >> /etc/profile
+            fi
         fi
     fi
 
     if [[ "$DRY_RUN" != "true" ]]; then
+        mkdir -p /usr/local/bin
         cat > "$cheatsheet_script" << 'MOTD'
 #!/usr/bin/env bash
-# /etc/profile.d/99-cheatsheet.sh — динамическая памятка при логине
-# Запуск вручную: cheatsheet
+# /usr/local/bin/cheatsheet — динамическая памятка при логине и по команде cheatsheet
 
 RESET=$'\e[0m'; BOLD=$'\e[1m'; DIM=$'\e[2m'
 RED=$'\e[0;31m'; GREEN=$'\e[0;32m'; YELLOW=$'\e[1;33m'
@@ -1074,12 +1138,13 @@ LOAD=$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo "?")
 DATE_STR=$(date '+%A, %d %B %Y  %H:%M %Z')
 TIMEZONE=$(timedatectl show -p Timezone --value 2>/dev/null || cat /etc/timezone 2>/dev/null || echo "?")
 MEM_INFO=$(free -h 2>/dev/null | awk 'NR==2{printf "%s / %s (своб. %s)",$3,$2,$4}')
-SWAP_INFO=$(free -h 2>/dev/null | awk 'NR==3{if($2=="0B")print "— не настроен"; else printf "%s / %s",$3,$2}')
+SWAP_INFO=$(free -h 2>/dev/null | awk 'NR==3{if($2=="0B" || $2=="0")print "— не настроен"; else printf "%s / %s",$3,$2}')
 DISK_INFO=$(df -h / 2>/dev/null | awk 'NR==2{printf "%s занято из %s (%s)",$3,$2,$5}')
 LOCAL_IP=$(hostname -I 2>/dev/null | awk '{print $1}' || echo "?")
 USERS_N=$(who 2>/dev/null | wc -l || echo "?")
-MY_IP=$(echo "$SSH_CLIENT" | awk '{print $1}' 2>/dev/null); [[ -z "$MY_IP" ]] && MY_IP="local"
+MY_IP=$(echo "${SSH_CLIENT:-}" | awk '{print $1}' 2>/dev/null); [[ -z "$MY_IP" ]] && MY_IP="local"
 COLS=$(tput cols 2>/dev/null || echo 80)
+(( COLS < 40 )) && COLS=80
 LINE=$(printf '%*s' "$COLS" '' | tr ' ' '─')
 
 echo ""
@@ -1246,7 +1311,6 @@ set tabsize 4
 set tabstospaces
 set linenumbers
 set mouse
-set smooth
 set cutfromcursor
 set casesensitive
 set historylog
@@ -1292,28 +1356,56 @@ harden_ssh() {
     if [[ "$DRY_RUN" != "true" ]]; then
         sshd_set() {
             local d="$1" v="$2"
-            if grep -qE "^#?[[:space:]]*${d}[[:space:]]" "$sshd_cfg"; then
-                sed -i -E "s|^#?[[:space:]]*${d}[[:space:]].*|${d} ${v}|" "$sshd_cfg"
+            if grep -qE "^#?${d}[[:space:]]" "$sshd_cfg"; then
+                sed -i -E "s|^#?${d}[[:space:]].*|${d} ${v}|" "$sshd_cfg"
             else
                 echo "${d} ${v}" >> "$sshd_cfg"
             fi
         }
 
-        sshd_set "PermitRootLogin"                "prohibit-password"
-        sshd_set "PasswordAuthentication"         "no"
-        sshd_set "PubkeyAuthentication"           "yes"
-        sshd_set "AuthorizedKeysFile"             ".ssh/authorized_keys"
-        sshd_set "PermitEmptyPasswords"           "no"
-        sshd_set "ChallengeResponseAuthentication" "no"
-        sshd_set "KbdInteractiveAuthentication"   "no"
-        sshd_set "X11Forwarding"                  "no"
-        sshd_set "PrintMotd"                      "no"
-        sshd_set "MaxAuthTries"                   "3"
-        sshd_set "MaxSessions"                    "10"
-        sshd_set "ClientAliveInterval"            "300"
-        sshd_set "ClientAliveCountMax"            "2"
-        sshd_set "LoginGraceTime"                 "30"
-        sshd_set "LogLevel"                       "VERBOSE"
+        sshd_set "PermitRootLogin"              "prohibit-password"
+        sshd_set "PasswordAuthentication"       "no"
+        sshd_set "PubkeyAuthentication"         "yes"
+        sshd_set "AuthorizedKeysFile"           ".ssh/authorized_keys"
+        sshd_set "PermitEmptyPasswords"         "no"
+        sshd_set "KbdInteractiveAuthentication" "no"
+        sshd_set "X11Forwarding"                "no"
+        sshd_set "PrintMotd"                    "no"
+        sshd_set "MaxAuthTries"                 "2"
+        sshd_set "MaxSessions"                  "10"
+        sshd_set "MaxStartups"                  "3:50:10"
+        sshd_set "ClientAliveInterval"          "300"
+        sshd_set "ClientAliveCountMax"          "2"
+        sshd_set "LoginGraceTime"               "20"
+        sshd_set "LogLevel"                     "VERBOSE"
+
+        if [[ -d /etc/ssh/sshd_config.d ]]; then
+            for conf in /etc/ssh/sshd_config.d/*.conf; do
+                [[ -f "$conf" && "$(basename "$conf")" != "00-server-init.conf" ]] || continue
+                if grep -qE '^[[:space:]]*PasswordAuthentication[[:space:]]+yes\b' "$conf" 2>/dev/null; then
+                    sed -i -E 's|^[[:space:]]*(PasswordAuthentication[[:space:]]+yes\b.*)|# overridden by 00-server-init.conf: \1|' "$conf"
+                fi
+            done
+            cat > /etc/ssh/sshd_config.d/00-server-init.conf << 'SSHDCFG'
+# /etc/ssh/sshd_config.d/00-server-init.conf — создано server-init.sh
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile .ssh/authorized_keys
+PermitEmptyPasswords no
+KbdInteractiveAuthentication no
+X11Forwarding no
+PrintMotd no
+MaxAuthTries 2
+MaxSessions 10
+MaxStartups 3:50:10
+ClientAliveInterval 300
+ClientAliveCountMax 2
+LoginGraceTime 20
+LogLevel VERBOSE
+SSHDCFG
+            log_ok "Создан /etc/ssh/sshd_config.d/00-server-init.conf"
+        fi
 
         if sshd -t 2>/dev/null; then
             # SSH_SERVICE определён detect_os() — ssh или sshd
@@ -1322,13 +1414,14 @@ harden_ssh() {
         else
             log_error "Ошибка синтаксиса sshd_config — откат"
             cp "${sshd_cfg}.bak" "$sshd_cfg"
+            rm -f /etc/ssh/sshd_config.d/00-server-init.conf
             return 1
         fi
     fi
 
     log_ok "SSH hardening применён"
     log_info "PermitRootLogin: prohibit-password | PasswordAuthentication: no"
-    log_info "MaxAuthTries: 3 | LoginGraceTime: 30s | ClientAlive: 5min"
+    log_info "MaxAuthTries: 2 | MaxStartups: 3:50:10 | LoginGraceTime: 20s | ClientAlive: 5min"
 }
 
 # ─── 10. Fail2ban + Recidive ──────────────────────────────────────────────────
@@ -1356,43 +1449,67 @@ install_fail2ban() {
     fi
 
     if [[ "$DRY_RUN" != "true" ]]; then
+        if [[ "$OS_FAMILY" == "debian" && "$HAS_SYSTEMD" == "true" ]]; then
+            pkg_install python3-systemd 2>/dev/null || true
+        fi
+
+        local f2b_banaction="iptables-multiport"
+        local f2b_banaction_allports="iptables-allports"
+        if command -v nft &>/dev/null && [[ -f /etc/fail2ban/action.d/nftables-multiport.conf ]]; then
+            f2b_banaction="nftables-multiport"
+            f2b_banaction_allports="nftables-allports"
+        fi
+
+        local f2b_sshd_source
+        if [[ "$HAS_SYSTEMD" == "true" ]]; then
+            f2b_sshd_source="backend  = systemd"
+        else
+            f2b_sshd_source=$'logpath  = %(sshd_log)s\nbackend  = %(sshd_backend)s'
+        fi
+
         # ВАЖНО: fail2ban не поддерживает inline-комментарии после значений!
-        cat > /etc/fail2ban/jail.local << 'F2B'
-# /etc/fail2ban/jail.local
-# Внимание: НЕ используйте inline-комментарии (# ...) после значений!
+        cat > /etc/fail2ban/jail.local << F2B
+# /etc/fail2ban/jail.local — создано server-init.sh
+# Внимание: НЕ используйте inline-комментарии (# ...) на одной строке со значениями!
 
 [DEFAULT]
-bantime  = 1h
-findtime = 10m
-maxretry = 5
-banaction          = iptables-multiport
-banaction_allports = iptables-allports
+bantime            = 4h
+findtime           = 1h
+maxretry           = 3
+bantime.increment  = true
+bantime.rndtime    = 15m
+bantime.factor     = 2
+bantime.maxtime    = 5w
+banaction          = ${f2b_banaction}
+banaction_allports = ${f2b_banaction_allports}
 backend            = auto
 usedns             = warn
-logencoding        = auto
+logencoding        = utf-8
 enabled            = false
 
-# ─── SSH ──────────────────────────────────────────────────────────────────────
+# ─── SSH (защита от распределённых и медленных ботнетов) ──────────────────────
+# При отключённом парольном входе 2 ошибки подряд за 1 час = гарантированный бот
 [sshd]
 enabled  = true
 port     = ssh
 filter   = sshd
-logpath  = %(sshd_log)s
-backend  = %(sshd_backend)s
-maxretry = 5
-bantime  = 1h
-findtime = 10m
+mode     = aggressive
+${f2b_sshd_source}
+maxretry = 2
+findtime = 1h
+bantime  = 4h
 
-# ─── RECIDIVE ─────────────────────────────────────────────────────────────────
-# IP попал в бан 5+ раз за сутки → блокировка на 2 недели
+# ─── RECIDIVE (блокировка рецидивистов по всем портам) ────────────────────────
+# 3 бана за 7 дней → полная блокировка всех портов на 4 недели
 [recidive]
 enabled   = true
 filter    = recidive
+backend   = auto
 logpath   = /var/log/fail2ban.log
 banaction = %(banaction_allports)s
-bantime   = 2w
-findtime  = 1d
-maxretry  = 5
+bantime   = 4w
+findtime  = 7d
+maxretry  = 3
 F2B
 
         log_ok "Создан /etc/fail2ban/jail.local"
@@ -1475,12 +1592,16 @@ verify_installation() {
     echo ""
     local configs=(
         "/etc/profile.d/99-server-init.sh"
-        "/etc/profile.d/99-cheatsheet.sh"
+        "/usr/local/bin/cheatsheet"
         "/usr/local/bin/view-pdf"
         "/etc/tmux.conf"
         "/etc/starship/starship.toml"
+        "/etc/sysctl.d/99-server-init.conf"
         "/etc/ssh/sshd_config.bak"
+        "/etc/fail2ban/jail.local"
     )
+    [[ "$HAS_SYSTEMD" == "true" ]] && configs+=("/etc/systemd/journald.conf.d/99-server-init.conf")
+    [[ -d /etc/ssh/sshd_config.d ]] && configs+=("/etc/ssh/sshd_config.d/00-server-init.conf")
     printf "  %-44s  %s\n" "КОНФИГ" "СТАТУС"
     printf "  %s\n" "$(printf '%0.s─' {1..55})"
     for cfg in "${configs[@]}"; do
@@ -1500,18 +1621,18 @@ print_summary() {
 
   Что было настроено:
   ┌─────────────────────────────────────────────────────────────────────┐
-  │  1.  Таймзона → Europe/Moscow, NTP синхронизация                    │
+  │  1.  Таймзона → Europe/Moscow, NTP, journald (200M / 1month)         │
   │  2.  Локали: LANG=en_US.UTF-8 + ru_RU.UTF-8                        │
-  │  3.  Дополнительные репозитории (EPEL/backports/community)          │
+  │  3.  Sysctl (BBR + сетевая защита) и доп. репозитории               │
   │  4.  CLI-стек: btop, htop, ncdu, rg, fd, jq, tmux, fzf, zoxide     │
   │  5.  Промпт starship с git, языками и временем выполнения           │
   │  6.  view-pdf: просмотр PDF в терминале (графика + текст)           │
   │  7.  chafa: отображение изображений в SSH-сессии                    │
-  │  8.  MOTD cheatsheet при логине + алиас cheatsheet                  │
+  │  8.  MOTD cheatsheet (/usr/local/bin/cheatsheet) + алиас            │
   │  9.  Глобальный profile.d: алиасы, горячие клавиши, функции        │
   │  10. Конфигурация tmux с vim-клавишами и статусной строкой          │
-  │  11. SSH hardening: только ключи, без паролей                       │
-  │  12. fail2ban: SSH + recidive (5 банов → 2 недели блокировки)       │
+  │  11. SSH hardening (sshd_config.d): только ключи, MaxAuthTries 2    │
+  │  12. fail2ban: SSH (aggressive) + recidive (3 бана/7д → 4 недели)   │
   └─────────────────────────────────────────────────────────────────────┘
 
 SUMMARY
