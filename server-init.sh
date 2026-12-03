@@ -67,6 +67,12 @@ PKG_MGR=""      # apt | dnf | yum | pacman | apk | zypper
 HAS_SYSTEMD=true
 SSH_SERVICE="ssh"   # ssh (Debian) или sshd (остальные)
 
+# ─── SSH-ключи, добавляемые в /root/.ssh/authorized_keys ─────────────────────
+SSH_PUBLIC_KEYS=(
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKTZInxJwOu59cJICNH4boabF5Bq1XASTnhTNvH1IsmS"
+    "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQD3H0tLIjwCMCtuoOn9KTU7itiLXBwCpQu94r4v7tHJJFnvmwiYftyiXxGigx4G92b+qB8Chl591mil2p/q3gdqSpPMqNAtlJkrcUcISTEUy1Qd7n0YVwuem+cOiQys+OF8n17yNe5lwsgEbC/cVG4YeFki9BEDU3igdrOeBLdWcDE7tg0ihluO/gY6/+39XK10o7+f7wTZQluV0j1r4n+ycZgMezH8Bl5WF7A2YagRjQBr5Iw6zB++WKxvrnBP7jPmGWhHPXo57ZSRbFz2lr4JSHzlKE9SnfBZ2K4mJvcmRTyuY2/Xq53Eza74SLnCQ866yznjLyDp4UjfXMsDLh97 KostiaevVI"
+)
+
 # ─── 0. Определение дистрибутива ─────────────────────────────────────────────
 detect_os() {
     if [[ -f /etc/os-release ]]; then
@@ -1337,11 +1343,42 @@ harden_ssh() {
 
     # Проверяем и очищаем authorized_keys
     local root_keys="/root/.ssh/authorized_keys"
-    if [[ -f "$root_keys" ]] && grep -qvE '^(ssh-|ecdsa-|sk-|#|$)' "$root_keys" 2>/dev/null; then
+    if [[ "$DRY_RUN" != "true" && -f "$root_keys" ]] && grep -qvE '^(ssh-|ecdsa-|sk-|#|$)' "$root_keys" 2>/dev/null; then
         log_step "Очищаем мусорные строки из authorized_keys..."
-        grep -E '^(ssh-|ecdsa-|sk-)' "$root_keys" | awk '!seen[$0]++' > "${root_keys}.tmp"
+        grep -E '^(ssh-|ecdsa-|sk-)' "$root_keys" 2>/dev/null | awk '!seen[$0]++' > "${root_keys}.tmp" || true
         mv "${root_keys}.tmp" "$root_keys"
         log_ok "authorized_keys очищен"
+    fi
+
+    # Добавляем заданные публичные SSH-ключи (идемпотентно, проверка по телу ключа)
+    if (( ${#SSH_PUBLIC_KEYS[@]} > 0 )); then
+        if [[ "$DRY_RUN" != "true" ]]; then
+            mkdir -p /root/.ssh
+            chmod 700 /root/.ssh
+            touch "$root_keys"
+            chmod 600 "$root_keys"
+            local added_keys=0
+            local pub_key key_blob
+            for pub_key in "${SSH_PUBLIC_KEYS[@]}"; do
+                key_blob=$(awk '{print $2}' <<< "$pub_key")
+                [[ -z "$key_blob" ]] && continue
+                if ! grep -qF "$key_blob" "$root_keys" 2>/dev/null; then
+                    if [[ -s "$root_keys" && "$(tail -c 1 "$root_keys" | wc -l)" -eq 0 ]]; then
+                        printf '\n' >> "$root_keys"
+                    fi
+                    printf '%s\n' "$pub_key" >> "$root_keys"
+                    (( ++added_keys ))
+                fi
+            done
+            chown -R root:root /root/.ssh 2>/dev/null || true
+            if (( added_keys > 0 )); then
+                log_ok "Добавлено SSH-ключей в ${root_keys}: ${added_keys}"
+            else
+                log_skip "Заданные SSH-ключи уже присутствуют в ${root_keys}"
+            fi
+        else
+            echo -e "  ${DIM}[dry-run] добавление ${#SSH_PUBLIC_KEYS[@]} SSH-ключей в ${root_keys}${RESET}"
+        fi
     fi
 
     local key_count; key_count=$(grep -cE '^(ssh-|ecdsa-|sk-)' "$root_keys" 2>/dev/null || echo 0)
